@@ -1772,14 +1772,16 @@ class Qwen3OmniMoeThinkerForConditionalGeneration(
         h_index = np.tile(np.arange(grid_h).reshape(1, -1, 1), (grid_t, 1, grid_w)).flatten()
         w_index = np.tile(np.arange(grid_w).reshape(1, 1, -1), (grid_t, grid_h, 1)).flatten()
         t_index_raw = np.arange(grid_t)
-        t_index_scaled = (t_index_raw * t_factor).astype(np.int64)
-        t_index = np.repeat(t_index_scaled, grid_h * grid_w)
+        t_index_exact = t_index_raw * t_factor
+        t_index = np.repeat(t_index_exact.astype(np.int64), grid_h * grid_w)
 
         video_pos = np.stack([t_index, h_index, w_index]) + start_idx
         audio_pos = np.broadcast_to(np.arange(audio_len), (3, audio_len)) + start_idx
 
-        video_t_values = video_pos[0]
-        audio_t_values = audio_pos[0]
+        # Order by the unrounded frame time, as get_updates_use_audio_in_video does
+        # for the prompt tokens. Rounded times would pair tokens with the wrong positions.
+        video_t_values = np.repeat(t_index_exact, grid_h * grid_w)
+        audio_t_values = np.arange(audio_len)
 
         pos_ids_list: list[np.ndarray] = []
         video_idx, audio_idx = 0, 0
