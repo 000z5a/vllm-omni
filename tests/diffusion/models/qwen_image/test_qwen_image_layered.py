@@ -72,3 +72,56 @@ def test_qwen_image_layered_forward_output_type(mocker: MockerFixture, output_ty
         (layers,) = result.output
         assert len(layers) == 2
         assert all(layer.mode == "RGBA" and layer.size == (16, 16) for layer in layers)
+
+
+def test_qwen_image_layered_forward_multiple_outputs(mocker: MockerFixture) -> None:
+    num_outputs, num_layers = 2, 3
+    pipeline = QwenImageLayeredPipeline.__new__(QwenImageLayeredPipeline)
+    nn.Module.__init__(pipeline)
+    pipeline.device = torch.device("cpu")
+    pipeline.vae_scale_factor = 8
+    pipeline.latent_channels = 1
+    pipeline.tokenizer_max_length = 1024
+    pipeline.scheduler = FlowMatchEulerDiscreteScheduler()
+    pipeline.transformer = SimpleNamespace(in_channels=4, guidance_embeds=False)
+    pipeline.text_encoder = SimpleNamespace(dtype=torch.float32)
+    decode = mocker.Mock(
+        side_effect=lambda latents, return_dict: (latents.mean((1, 3, 4), True).expand(-1, 4, 1, 16, 16),)
+    )
+    pipeline.vae = SimpleNamespace(
+        dtype=torch.float32,
+        config=SimpleNamespace(z_dim=1, latents_mean=[0.0], latents_std=[1.0]),
+        decode=decode,
+    )
+    pipeline.image_processor = VaeImageProcessor(vae_scale_factor=16)
+
+    frames = torch.tensor([[-0.5, -1.0, -0.6, -0.2], [0.5, 0.2, 0.6, 1.0]])
+    denoised = frames[:, :, None].expand(num_outputs, num_layers + 1, 4).contiguous()
+    mocker.patch.object(pipeline, "check_cfg_parallel_validity", return_value=True)
+    mocker.patch.object(pipeline, "encode_prompt", return_value=(torch.zeros(num_outputs, 2, 4), None))
+    mocker.patch.object(pipeline, "diffuse", return_value=denoised)
+    request = OmniDiffusionRequest(
+        request_id="qwen-image-layered-multiple-outputs",
+        prompt={
+            "prompt": "separate the foreground and background",
+            "additional_information": {
+                "preprocessed_image": torch.zeros(1, 1, 1, 2, 2),
+                "calculated_height": 16,
+                "calculated_width": 16,
+            },
+        },
+        sampling_params=OmniDiffusionSamplingParams(
+            height=16,
+            width=16,
+            layers=num_layers,
+            num_inference_steps=1,
+            true_cfg_scale=1.0,
+            num_outputs_per_prompt=num_outputs,
+            latents=torch.zeros_like(denoised),
+        ),
+    )
+
+    result = pipeline.forward(DiffusionRequestBatch([request]))
+
+    pixels = [[layer.getpixel((0, 0))[0] for layer in layers] for layers in result.output]
+    assert pixels == [[0, 51, 102], [153, 204, 255]]
