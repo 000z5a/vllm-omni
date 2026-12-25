@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
+import threading
 from types import SimpleNamespace
 
 import numpy as np
@@ -8,7 +9,9 @@ import pytest
 import torch
 
 from vllm_omni.engine.serialization import serialize_additional_information
+from vllm_omni.model_executor.models.glm_tts import glm_tts_dit_wrapper
 from vllm_omni.model_executor.models.glm_tts.glm_tts_dit_wrapper import (
+    GLMTTSDiTForGeneration,
     split_request_ids,
     valid_speech_tokens,
 )
@@ -272,7 +275,7 @@ def test_ar_to_dit_async_chunk_keeps_progressive_block_pattern_fixed() -> None:
     assert final_payload.kv_metadata["glm_tts"]["block_pattern"] == [25, 50, 200]
 
 
-def test_ar_to_dit_async_chunk_terminal_boundary_is_metadata_only() -> None:
+def test_ar_to_dit_async_chunk_terminal_boundary_resends_prefix() -> None:
     transfer = _transfer_manager()
     request = _Request()
     payloads = []
@@ -296,10 +299,61 @@ def test_ar_to_dit_async_chunk_terminal_boundary_is_metadata_only() -> None:
 
     assert len(payloads) == 2
     assert final_payload is not None
-    assert _audio_codes(final_payload) == []
+    assert _audio_codes(final_payload) == list(range(50))
     assert final_payload.meta.left_context_size == 50
     assert final_payload.meta.req_id == ["req-1"]
     assert bool(final_payload.meta.stream_finished.item())
+
+
+@pytest.mark.parametrize("num_tokens", [24, 25, 26, 75, 76, 275])
+def test_async_chunk_stream_emits_full_audio(monkeypatch, num_tokens: int) -> None:
+    """Chunks must add up to the whole waveform, also when speech ends on a chunk boundary."""
+    samples_per_mel = 480
+    dit = GLMTTSDiTForGeneration.__new__(GLMTTSDiTForGeneration)
+    torch.nn.Module.__init__(dit)
+    dit._stream_cache_lock = threading.Lock()
+    dit._stream_state_by_req = {}
+    dit._stream_last_seen = {}
+    dit._stream_forward_count = 0
+    dit.sample_rate = dit._vocoder_sample_rate = 24000
+    dit.mel_framerate = 50
+    dit.input_frame_rate = 25
+    dit.mel_dim = 80
+    dit.n_timesteps = 1
+    dit.remove_spkr_concat_condition = True
+    dit.spkr_emb_adaln = False
+    dit._vocoder = object()
+    dit._do_sample = lambda **kwargs: (torch.zeros_like(kwargs["mel_cond"]), {})
+    # A ramp makes dropped, repeated and reordered samples visible.
+    monkeypatch.setattr(
+        glm_tts_dit_wrapper, "mel_to_audio", lambda vocoder, mel: torch.arange(mel.shape[1] * samples_per_mel).double()
+    )
+
+    transfer = _progressive_transfer_manager()
+    request = _Request()
+    audio = []
+    # The finish signal arrives after the last token and carries none.
+    for step in range(num_tokens + 1):
+        finished = step == num_tokens
+        output = None if finished else {"speech_tokens": torch.tensor([[step]])}
+        payload = ar_to_dit_async_chunk(transfer, output, request, is_finished=finished)
+        if payload is None:
+            continue
+        codes = payload.codes.audio
+        info = {
+            "meta": {
+                "req_id": payload.meta.req_id,
+                "left_context_size": payload.meta.left_context_size,
+                "stream_finished": payload.meta.stream_finished,
+            },
+            "kv_metadata": payload.kv_metadata,
+        }
+        result = dit.forward(
+            codes, torch.arange(len(codes)), model_intermediate_buffer=[info], seq_token_counts=[len(codes)]
+        )
+        audio.append(result.multimodal_outputs["audio"][0])
+
+    torch.testing.assert_close(torch.cat(audio).double(), torch.arange(num_tokens * 2 * samples_per_mel).double())
 
 
 def test_ar_to_dit_async_chunk_finished_flushes_partial_unsent_tail() -> None:

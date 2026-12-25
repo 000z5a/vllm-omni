@@ -324,10 +324,10 @@ def ar_to_dit_async_chunk(
     # Terminal: no tokens, or finished on/before chunk boundary
     if finished and length <= emitted_token_len:
         state["terminal_sent"] = True
-        # Boundary finish is metadata-only: the cumulative prefix has already
-        # been emitted, so resending it would make the DiT/vocoder redo work
-        # and can duplicate audio.
-        return _make_payload([], tok_offset=emitted_token_len, is_terminal=True)
+        # Non-final chunks hold back lookahead and crossfade audio. Resend the
+        # cumulative prefix so the DiT emits that tail; its wav pointer skips
+        # the samples that were already sent.
+        return _make_payload(list(token_frames), tok_offset=emitted_token_len, is_terminal=True)
 
     if length <= 0:
         return None
