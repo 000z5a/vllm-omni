@@ -240,8 +240,6 @@ def expand_cfg_prompts_think(
             "prompt": cfg_img_text,
             "modalities": ["img2img"],
         }
-        if mm_data:
-            _with_source_image(cfg_img_dict, prompt, mm_data)
 
         return [
             ExpandedPrompt(

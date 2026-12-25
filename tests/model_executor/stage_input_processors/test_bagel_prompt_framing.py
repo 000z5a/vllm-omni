@@ -124,3 +124,17 @@ def test_think_img2img_companions_keep_the_system_segment() -> None:
 
     assert cfg_text.prompt["prompt"] == f"{BOS}{SYSTEM}{EOS}{IMG2IMG_PLACEHOLDER}{BOS}blurry{EOS}"
     assert cfg_img.prompt["prompt"] == f"{BOS}{SYSTEM}{EOS}{BOS}make it green{EOS}"
+
+
+def test_think_img2img_image_branch_has_no_source_image() -> None:
+    prompt = {
+        "prompt": f"{BOS}{SYSTEM}{EOS}{IMG2IMG_PLACEHOLDER}{BOS}make the circle green{EOS}",
+        "modalities": ["img2img"],
+        "multi_modal_data": {"img2img": [object()]},
+    }
+    cfg_text, cfg_img = expand_cfg_prompts_think(prompt, SimpleNamespace(extra_args={"negative_prompt": ""}))
+
+    assert cfg_text.prompt["multi_modal_data"] is prompt["multi_modal_data"]
+    assert cfg_img.prompt["prompt"] == f"{BOS}{SYSTEM}{EOS}{BOS}make the circle green{EOS}"
+    # The processor would prepend the image again if the companion carried it.
+    assert "multi_modal_data" not in cfg_img.prompt
