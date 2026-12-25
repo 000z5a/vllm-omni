@@ -369,6 +369,26 @@ def test_incremental_request_audio_matches_full_decode(mode):
     torch.testing.assert_close(incremental, full_suffix, atol=1e-5, rtol=1e-4)
 
 
+@pytest.mark.parametrize("prefix_frames", [0, 48, 100])
+def test_eager_full_utterance_batch_matches_full_decode(prefix_frames):
+    """A whole utterance sent as one stateful chunk decodes once, also past ``chunk_size``."""
+    torch.manual_seed(11)
+    decoder = _make_small_decoder()
+    decoder._incremental_chunk_frames = 25
+    # Total frames, reference included: short, at chunk_size (300) and past it.
+    lengths = [prefix_frames + 1, 120, 300, 301, 325, 326, 640]
+    codes = torch.randint(0, decoder.config.codebook_size, (len(lengths), decoder.config.num_quantizers, max(lengths)))
+    caches: list[dict[str, Any]] = [{"prefix_frames": prefix_frames} for _ in lengths]
+
+    with torch.no_grad():
+        outputs = decoder.batched_chunked_decode(codes, lengths, caches=caches)
+        for row, length in enumerate(lengths):
+            full = decoder._forward_exact(codes[row : row + 1, :, :length])
+            expected = full[0, :, prefix_frames * decoder.total_upsample :]
+            assert outputs[row].shape == expected.shape
+            torch.testing.assert_close(outputs[row], expected, atol=1e-5, rtol=1e-4)
+
+
 def test_single_frame_xvec_prefix_keeps_all_next_chunk_conv_frames():
     torch.manual_seed(4)
     config = Qwen3TTSTokenizerV2DecoderConfig(

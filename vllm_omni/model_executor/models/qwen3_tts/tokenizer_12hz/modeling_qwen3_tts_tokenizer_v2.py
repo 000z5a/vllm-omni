@@ -1391,6 +1391,17 @@ class Qwen3TTSTokenizerV2Decoder(Qwen3TTSTokenizerV2DecoderPreTrainedModel):
                 left_context_size=left_context_size,
             )
 
+        if caches is not None:
+            # The request state already carries the left context, so stateful
+            # input is one decode step. Splitting it would feed context frames
+            # again as new suffix frames.
+            is_first_stateful_chunk = "suffix_quantized" not in caches
+            wav = self(codes, caches)
+            if is_first_stateful_chunk:
+                suffix_frames = codes.shape[-1] - int(caches["prefix_frames"])
+                wav = wav[..., -suffix_frames * self.total_upsample :]
+            return wav
+
         # Original implementation (eager mode)
         wavs = []
         start_index = 0
@@ -1398,16 +1409,8 @@ class Qwen3TTSTokenizerV2Decoder(Qwen3TTSTokenizerV2DecoderPreTrainedModel):
             end_index = min(start_index + chunk_size, codes.shape[-1])
             context_size = left_context_size if start_index - left_context_size > 0 else start_index
             codes_chunk = codes[..., start_index - context_size : end_index]
-            is_first_stateful_chunk = caches is not None and "suffix_quantized" not in caches
-            wav_chunk = self(codes_chunk, caches)
-            if caches is not None:
-                if is_first_stateful_chunk:
-                    logical_prefix_frames = int(caches["prefix_frames"])
-                    suffix_frames = codes_chunk.shape[-1] - logical_prefix_frames
-                    wav_chunk = wav_chunk[..., -suffix_frames * self.total_upsample :]
-                wavs.append(wav_chunk)
-            else:
-                wavs.append(wav_chunk[..., context_size * self.total_upsample :])
+            wav_chunk = self(codes_chunk)
+            wavs.append(wav_chunk[..., context_size * self.total_upsample :])
             start_index = end_index
         output = torch.cat(wavs, dim=-1)
         return output
