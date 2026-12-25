@@ -1056,7 +1056,7 @@ class MingFlashOmniThinkerForConditionalGeneration(
     ) -> Iterator[tuple[int, str, dict[str, Any]]]:
         """Iterate over image/video features sorted by token position.
 
-        Yields: (offset, modality, feature_data) where feature_data contains:
+        Yields: (first patch offset, modality, feature_data) where feature_data contains:
         - image: {"grid_t", "grid_h", "grid_w", "second_per_grid_t"}
         - video: {"grid_t", "grid_h", "grid_w", "second_per_grid_t"}
 
@@ -1069,8 +1069,9 @@ class MingFlashOmniThinkerForConditionalGeneration(
             if mm_feature.data is None:
                 continue
 
-            offset = mm_feature.mm_position.offset
             modality = mm_feature.modality
+            # The placeholder starts with <image>/<video>; the grid starts at the first patch token.
+            offset = mm_feature.mm_position.extract_embeds_range()[0][0]
 
             if modality == "image":
                 t, h, w = mm_feature.data["image_grid_thw"].data.tolist()
