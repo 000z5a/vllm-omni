@@ -49,6 +49,32 @@ def _maybe_prefix(prefix: str, name: str) -> str:
     return f"{prefix}.{name}" if prefix else name
 
 
+def _get_request_generator(
+    info: dict[str, Any],
+    state: dict[str, Any],
+    sampling_params: Any,
+    device: torch.device,
+) -> torch.Generator | None:
+    """Return the request's audio-code RNG, or ``None`` if it has no seed.
+
+    The generator is kept in the per-request ``state`` so that it advances
+    across decode steps and never depends on the other requests in the batch.
+    """
+    generator = state.get("local_generator")
+    if generator is None:
+        seed = info.get("seed")
+        if isinstance(seed, (list, tuple)):
+            seed = seed[0] if seed else None
+        if seed is None:
+            seed = get_tts_local_seed(sampling_params)
+        if seed is None:
+            seed = getattr(sampling_params, "seed", None)
+        if seed is not None:
+            generator = torch.Generator(device=device).manual_seed(int(seed))
+            state["local_generator"] = generator
+    return generator
+
+
 def _iter_state_row_spans(
     states: Sequence[dict[str, Any] | None],
     spans: Sequence[tuple[int, int]] | None,
@@ -532,6 +558,7 @@ class MossTTSDelayTalkerForGeneration(nn.Module):
         logits: torch.Tensor,
         top_k: int,
         temperature: float,
+        generator: torch.Generator | None = None,
     ) -> torch.Tensor:
         """Top-k sampling on a (..., V) logits tensor returning (...,) ids."""
         if temperature > 0:
@@ -544,7 +571,7 @@ class MossTTSDelayTalkerForGeneration(nn.Module):
             return logits.argmax(dim=-1)
         probs = torch.softmax(logits, dim=-1)
         flat = probs.reshape(-1, probs.shape[-1])
-        sampled = torch.multinomial(flat, num_samples=1).reshape(probs.shape[:-1])
+        sampled = torch.multinomial(flat, num_samples=1, generator=generator).reshape(probs.shape[:-1])
         return sampled
 
     def _sample_audio_codes(
@@ -576,6 +603,7 @@ class MossTTSDelayTalkerForGeneration(nn.Module):
 
         audio_top_k = 25
         audio_temp = 1.7
+        generator = state.get("local_generator")
 
         if self._stacked_audio_head_w is not None:
             # Single batched matmul: (n_vq, V+1, H) @ (H,) → (n_vq, V+1).
@@ -595,7 +623,8 @@ class MossTTSDelayTalkerForGeneration(nn.Module):
                     active_logits,
                 )
             probs = torch.softmax(active_logits, dim=-1)
-            codes[active_start:active_end] = torch.multinomial(probs, num_samples=1).squeeze(-1).long()
+            sampled = torch.multinomial(probs, num_samples=1, generator=generator)
+            codes[active_start:active_end] = sampled.squeeze(-1).long()
             return codes
 
         # Fallback: per-head loop (used before load_weights() completes).
@@ -604,7 +633,7 @@ class MossTTSDelayTalkerForGeneration(nn.Module):
             logits = head(last_h).reshape(-1)  # (V,)
             logits[..., -1] = float("-inf")
             logits[..., self.audio_pad_code] = float("-inf")
-            sampled = self._sample_with_top_k(logits, audio_top_k, audio_temp)
+            sampled = self._sample_with_top_k(logits, audio_top_k, audio_temp, generator=generator)
             codes[i] = sampled.long()
         return codes
 
@@ -667,6 +696,7 @@ class MossTTSDelayTalkerForGeneration(nn.Module):
                     f"for {len(info_dicts)} request infos, got {0 if spans is None else len(spans)}"
                 )
 
+            sampling_params = kwargs.get("request_sampling_params")
             for i, info in enumerate(info_dicts):
                 if not isinstance(info, dict):
                     per_req_codes.append(hidden.new_empty((0, self.n_vq), dtype=torch.long))
@@ -680,6 +710,12 @@ class MossTTSDelayTalkerForGeneration(nn.Module):
                 # Sample new audio codes from the last hidden state of this request.
                 last_h = hidden[row_end - 1].unsqueeze(0)  # (1, H)
                 state = info.get("audio_state", {}) or {}
+                params = (
+                    sampling_params[i]
+                    if sampling_params is not None and i < len(sampling_params)
+                    else info.get("sampling_params")
+                )
+                _get_request_generator(info, state, params, hidden.device)
                 new_codes = self._sample_audio_codes(last_h, state)  # (n_vq,)
 
                 acc = (info.get("audio_codes", {}) or {}).get("accumulated")
@@ -1114,23 +1150,12 @@ class MossTTSRealtimeTalkerForGeneration(nn.Module):
                 if state.get("is_stopping"):
                     continue  # already stopped — no more audio frames
 
-                generator = state.get("local_generator")
-                if generator is None:
-                    seed = info.get("seed")
-                    if isinstance(seed, (list, tuple)):
-                        seed = seed[0] if seed else None
-                    params = (
-                        sampling_params[i]
-                        if sampling_params is not None and i < len(sampling_params)
-                        else info.get("sampling_params")
-                    )
-                    if seed is None:
-                        seed = get_tts_local_seed(params)
-                    if seed is None:
-                        seed = getattr(params, "seed", None)
-                    if seed is not None:
-                        generator = torch.Generator(device=hidden.device).manual_seed(int(seed))
-                        state["local_generator"] = generator
+                params = (
+                    sampling_params[i]
+                    if sampling_params is not None and i < len(sampling_params)
+                    else info.get("sampling_params")
+                )
+                generator = _get_request_generator(info, state, params, hidden.device)
 
                 last_h = hidden[row_end - 1].unsqueeze(0)  # (1, H)
                 # Sampling parameters mirror upstream ``MossTTSRealtimeInference.generate``:
